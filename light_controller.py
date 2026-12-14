@@ -49,7 +49,10 @@ state_lock = threading.Lock()
 stop_event = threading.Event()
 
 light_states = {name: False for name in LIGHT_NAMES}
+current_brightness = 128
+current_color_temp = 370
 manual_brightness = False
+manual_color_temp = False
 
 is_dimming = False
 dim_direction = -1
@@ -151,7 +154,7 @@ def update_alarm_config(enabled: bool, wake_up_time: str, sunrise_minutes: int) 
 
 
 def set_presence_locked(home: bool, source: str, client: mqtt.Client) -> None:
-    global manual_brightness, is_dimming
+    global manual_brightness, manual_color_temp, is_dimming
     changed = (alarm_cfg["is_home"] != home)
     alarm_cfg["is_home"] = home
     if changed:
@@ -159,6 +162,7 @@ def set_presence_locked(home: bool, source: str, client: mqtt.Client) -> None:
 
     if not home:
         manual_brightness = False
+        manual_color_temp = False
         if is_dimming:
             is_dimming = False
             publish_to_lights(client, {"brightness_move": 0})
@@ -250,30 +254,108 @@ def mark_home_on_physical_press(source: str) -> None:
         print(f"[Presence] Fysisk tryk ({source}) -> Sætter status til Hjemme")
 
 
-def toggle_lights(client: mqtt.Client, source: str) -> None:
-    global manual_brightness, is_dimming
-    mark_home_on_physical_press(source)
+def toggle_lights(client: mqtt.Client, source: str, physical: bool = True) -> None:
+    global manual_brightness, manual_color_temp, is_dimming
+    global current_brightness, current_color_temp
+    if physical:
+        mark_home_on_physical_press(source)
     manual_brightness = False
+    manual_color_temp = False
     if is_dimming:
         is_dimming = False
         publish_to_lights(client, {"brightness_move": 0})
 
     if any(light_states.values()):
-        print(f"[{source}] Kort tryk -> Slukker lys")
+        print(f"[{source}] Slukker lys")
         for light in LIGHT_NAMES:
             light_states[light] = False
         publish_to_lights(client, {"state": "OFF", "transition": 1})
     else:
         params = current_light_params_locked(transition=1)
         params["state"] = "ON"
-        print(f"[{source}] Kort tryk -> Tænder på døgnrytme: {params}")
+        current_brightness = params["brightness"]
+        current_color_temp = params["color_temp"]
+        print(f"[{source}] Tænder på døgnrytme: {params}")
         for light in LIGHT_NAMES:
             light_states[light] = True
         publish_to_lights(client, params)
 
 
+def apply_web_light_command_locked(data: dict, client: mqtt.Client) -> dict:
+    global manual_brightness, manual_color_temp, is_dimming
+    global current_brightness, current_color_temp
+
+    if is_dimming:
+        is_dimming = False
+        publish_to_lights(client, {"brightness_move": 0})
+
+    action = data.get("action")
+    if action == "toggle":
+        toggle_lights(client, "web", physical=False)
+    elif action == "circadian":
+        manual_brightness = False
+        manual_color_temp = False
+        params = current_light_params_locked(transition=1)
+        params["state"] = "ON"
+        current_brightness = params["brightness"]
+        current_color_temp = params["color_temp"]
+        for light in LIGHT_NAMES:
+            light_states[light] = True
+        publish_to_lights(client, params)
+        print(f"[web] Følger døgnrytme: {params}")
+    else:
+        payload = {}
+        if "state" in data:
+            state_val = str(data["state"]).upper()
+            if state_val not in ("ON", "OFF"):
+                raise ValueError("state skal være ON eller OFF")
+            payload["state"] = state_val
+            if state_val == "OFF":
+                manual_brightness = False
+                manual_color_temp = False
+                for light in LIGHT_NAMES:
+                    light_states[light] = False
+                payload["transition"] = 1
+                publish_to_lights(client, payload)
+                print("[web] Slukker lys")
+                return get_light_status_locked()
+
+        if "brightness" in data:
+            bri = max(1, min(254, int(data["brightness"])))
+            payload["brightness"] = bri
+            current_brightness = bri
+            manual_brightness = True
+
+        if "color_temp" in data:
+            ct = max(154, min(500, int(data["color_temp"])))
+            payload["color_temp"] = ct
+            current_color_temp = ct
+            manual_color_temp = True
+
+        if not payload:
+            raise ValueError("Ingen gyldige felter angivet")
+
+        payload["state"] = "ON"
+        payload["transition"] = 0.3
+        for light in LIGHT_NAMES:
+            light_states[light] = True
+        publish_to_lights(client, payload)
+        print(f"[web] Manuel styring: {payload}")
+
+    return get_light_status_locked()
+
+
+def get_light_status_locked() -> dict:
+    return {
+        "on": any(light_states.values()),
+        "brightness": current_brightness,
+        "color_temp": current_color_temp,
+        "manual": manual_brightness or manual_color_temp,
+    }
+
+
 def start_dimming(client: mqtt.Client, source: str) -> None:
-    global is_dimming, dim_direction, manual_brightness
+    global is_dimming, dim_direction, manual_brightness, current_color_temp
     mark_home_on_physical_press(source)
     if is_dimming:
         return
@@ -284,6 +366,7 @@ def start_dimming(client: mqtt.Client, source: str) -> None:
     if not any(light_states.values()):
         dim_direction = 1
         params = current_light_params_locked(transition=0)
+        current_color_temp = params["color_temp"]
         for light in LIGHT_NAMES:
             light_states[light] = True
         publish_to_lights(client, {
@@ -354,11 +437,12 @@ def on_connect(client, userdata, flags, reason_code, properties):
     client.subscribe(f"{BASE_TOPIC}/{HUE_SWITCH_NAME}")
     for light in LIGHT_NAMES:
         client.subscribe(f"{BASE_TOPIC}/{light}")
-        client.publish(f"{BASE_TOPIC}/{light}/get", json.dumps({"state": ""}))
+        client.publish(f"{BASE_TOPIC}/{light}/get", json.dumps({"state": "", "brightness": "", "color_temp": ""}))
 
 
 def on_message(client, userdata, msg):
     global zb_pressed, zb_hold_triggered, zb_hold_timer, is_dimming
+    global current_brightness, current_color_temp
 
     try:
         data = json.loads(msg.payload.decode("utf-8"))
@@ -366,9 +450,14 @@ def on_message(client, userdata, msg):
         return
 
     for light in LIGHT_NAMES:
-        if msg.topic == f"{BASE_TOPIC}/{light}" and "state" in data:
+        if msg.topic == f"{BASE_TOPIC}/{light}":
             with state_lock:
-                light_states[light] = (data["state"] == "ON")
+                if "state" in data:
+                    light_states[light] = (data["state"] == "ON")
+                if isinstance(data.get("brightness"), (int, float)):
+                    current_brightness = max(1, min(254, int(data["brightness"])))
+                if isinstance(data.get("color_temp"), (int, float)):
+                    current_color_temp = max(154, min(500, int(data["color_temp"])))
             return
 
     if msg.topic == f"{BASE_TOPIC}/{ZB_SWITCH_NAME}" and data.get("action") == "toggle":
@@ -419,6 +508,9 @@ def render_page(notice: str = "") -> str:
         params = current_light_params_locked()
         sunrise_h, _ = get_schedule_hours_locked()
         lights_on = any(light_states.values())
+        bri_now = current_brightness if lights_on else params["brightness"]
+        ct_now = current_color_temp if lights_on else params["color_temp"]
+        is_manual = manual_brightness or manual_color_temp
 
     start_h = int(sunrise_h)
     start_m = int(round((sunrise_h - start_h) * 60))
@@ -426,7 +518,11 @@ def render_page(notice: str = "") -> str:
         start_h = (start_h + 1) % 24
         start_m = 0
     start_str = f"{start_h:02d}:{start_m:02d}"
-    bri_pct = round(params["brightness"] / 254 * 100)
+
+    circ_bri_pct = round(params["brightness"] / 254 * 100)
+    now_bri_pct = max(1, round(bri_now / 254 * 100))
+    now_kelvin = max(2000, min(6500, round(1_000_000 / ct_now)))
+
     checked = "checked" if cfg["enabled"] else ""
     notice_html = f'<p class="notice">{html.escape(notice)}</p>' if notice else ""
 
@@ -436,12 +532,18 @@ def render_page(notice: str = "") -> str:
     next_home_val = "false" if is_home else "true"
     presence_btn_txt = "Skift til Ude (sluk lys)" if is_home else "Skift til Hjemme"
 
+    light_badge_cls = "badge-home" if lights_on else "badge-off"
+    light_badge_txt = "Tændt" if lights_on else "Slukket"
+    if lights_on and is_manual:
+        light_badge_txt += " (manuel)"
+    toggle_btn_txt = "Sluk lys" if lights_on else "Tænd lys"
+
     return f"""<!doctype html>
 <html lang="da">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Morgenlys</title>
+  <title>Lys & Morgenrutine</title>
   <style>
     body {{ font-family: -apple-system, system-ui, sans-serif; background: #121214; color: #f1f1f4;
             max-width: 420px; margin: 24px auto; padding: 0 18px; }}
@@ -453,21 +555,59 @@ def render_page(notice: str = "") -> str:
       border-radius: 10px; border: 1px solid #353542; background: #121214;
       color: #fff; font-size: 1.1rem;
     }}
+    input[type="range"] {{
+      width: 100%; margin-top: 8px; height: 10px; border-radius: 999px;
+      appearance: none; -webkit-appearance: none; background: #353542; outline: none;
+    }}
+    input[type="range"]::-webkit-slider-thumb {{
+      -webkit-appearance: none; width: 26px; height: 26px; border-radius: 50%;
+      background: #fff; border: 2px solid #121214; cursor: pointer;
+    }}
+    #ct-slider {{ background: linear-gradient(to right, #ff9d3b, #fff1d6, #cce6ff); }}
+    .slider-head {{ display: flex; justify-content: space-between; font-size: 0.95rem; color: #b8b8c4; margin-top: 16px; }}
+    .slider-head strong {{ color: #fff; }}
+    .btn-row {{ display: flex; gap: 10px; margin-top: 14px; }}
+    .btn-row button {{ margin-top: 0; }}
     .toggle {{ display: flex; align-items: center; justify-content: space-between; margin-top: 0; color: #fff; }}
     input[type="checkbox"] {{ width: 24px; height: 24px; accent-color: #f59e0b; }}
     button {{ width: 100%; margin-top: 16px; padding: 14px; border: none; border-radius: 10px;
-              background: #f59e0b; color: #121214; font-size: 1.05rem; font-weight: 600; cursor: pointer; }}
+              background: #f59e0b; color: #121214; font-size: 1.02rem; font-weight: 600; cursor: pointer; }}
     button.secondary {{ background: #2d2d38; color: #f1f1f4; }}
-    .badge {{ display: inline-block; padding: 6px 12px; border-radius: 999px; font-size: 0.9rem; font-weight: 600; }}
+    .badge {{ display: inline-block; padding: 6px 12px; border-radius: 999px; font-size: 0.88rem; font-weight: 600; }}
     .badge-home {{ background: #1f3a29; color: #9ae6b4; }}
     .badge-away {{ background: #4a2323; color: #feb2b2; }}
+    .badge-off {{ background: #2d2d38; color: #a0a0b0; }}
     .meta {{ font-size: 0.9rem; color: #a0a0b0; line-height: 1.6; }}
     .notice {{ background: #1f3a29; color: #9ae6b4; padding: 10px 12px; border-radius: 8px; }}
   </style>
 </head>
 <body>
-  <h1>Morgenlys & Døgnrytme</h1>
+  <h1>Lys & Morgenrutine</h1>
   {notice_html}
+
+  <div class="card">
+    <div class="toggle">
+      <span>Lysstyring</span>
+      <span id="light-badge" class="badge {light_badge_cls}">{light_badge_txt}</span>
+    </div>
+    <div class="btn-row">
+      <button type="button" id="toggle-btn">{toggle_btn_txt}</button>
+      <button type="button" id="circ-btn" class="secondary">Følg døgnrytme</button>
+    </div>
+
+    <div class="slider-head">
+      <span>Lysstyrke</span>
+      <strong id="bri-val">{now_bri_pct}%</strong>
+    </div>
+    <input type="range" id="bri-slider" min="1" max="100" value="{now_bri_pct}">
+
+    <div class="slider-head">
+      <span>Farvetemperatur (Varm ↔ Kold)</span>
+      <strong id="ct-val">{now_kelvin} K</strong>
+    </div>
+    <input type="range" id="ct-slider" min="2000" max="6500" step="50" value="{now_kelvin}">
+  </div>
+
   <form class="card" method="POST" action="/presence">
     <div class="toggle">
       <span>Status</span>
@@ -476,6 +616,7 @@ def render_page(notice: str = "") -> str:
     <input type="hidden" name="home" value="{next_home_val}">
     <button type="submit" class="secondary">{presence_btn_txt}</button>
   </form>
+
   <form class="card" method="POST" action="/">
     <label class="toggle">
       <span>Morgenlys aktivt</span>
@@ -489,11 +630,91 @@ def render_page(notice: str = "") -> str:
     </label>
     <button type="submit">Gem morgenrutine</button>
   </form>
+
   <div class="card meta">
     <div><strong>Solopgang starter:</strong> kl. {start_str}</div>
-    <div><strong>Døgnrytme lige nu:</strong> {bri_pct}% lysstyrke ({params['brightness']}/254), {params['color_temp']} mired</div>
-    <div><strong>Lamper lige nu:</strong> {"Tændt" if lights_on else "Slukket"}</div>
+    <div><strong>Døgnrytme lige nu:</strong> {circ_bri_pct}% styrke ({params['brightness']}/254), {round(1_000_000 / params['color_temp'])} K</div>
   </div>
+
+  <script>
+    const badge = document.getElementById("light-badge");
+    const toggleBtn = document.getElementById("toggle-btn");
+    const circBtn = document.getElementById("circ-btn");
+    const briSlider = document.getElementById("bri-slider");
+    const briVal = document.getElementById("bri-val");
+    const ctSlider = document.getElementById("ct-slider");
+    const ctVal = document.getElementById("ct-val");
+
+    function updateUI(st) {{
+      badge.className = "badge " + (st.on ? "badge-home" : "badge-off");
+      badge.textContent = st.on ? (st.manual ? "Tændt (manuel)" : "Tændt") : "Slukket";
+      toggleBtn.textContent = st.on ? "Sluk lys" : "Tænd lys";
+      if (st.brightness) {{
+        const pct = Math.max(1, Math.round(st.brightness / 254 * 100));
+        briSlider.value = pct;
+        briVal.textContent = pct + "%";
+      }}
+      if (st.color_temp) {{
+        const k = Math.max(2000, Math.min(6500, Math.round(1000000 / st.color_temp)));
+        ctSlider.value = k;
+        ctVal.textContent = k + " K";
+      }}
+    }}
+
+    async function sendLight(payload, syncSliders = false) {{
+      const res = await fetch("/api/light", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify(payload)
+      }});
+      if (res.ok) {{
+        const st = await res.json();
+        if (syncSliders) {{
+          updateUI(st);
+        }} else {{
+          badge.className = "badge " + (st.on ? "badge-home" : "badge-off");
+          badge.textContent = st.on ? (st.manual ? "Tændt (manuel)" : "Tændt") : "Slukket";
+          toggleBtn.textContent = st.on ? "Sluk lys" : "Tænd lys";
+        }}
+      }}
+    }}
+
+    let briTimer = null;
+    let ctTimer = null;
+
+    toggleBtn.addEventListener("click", () => sendLight({{ action: "toggle" }}, true));
+    circBtn.addEventListener("click", () => sendLight({{ action: "circadian" }}, true));
+
+    function pushBri() {{
+      const pct = Number(briSlider.value);
+      const bri = Math.max(1, Math.min(254, Math.round(pct / 100 * 254)));
+      sendLight({{ brightness: bri }});
+    }}
+    briSlider.addEventListener("input", () => {{
+      briVal.textContent = briSlider.value + "%";
+      clearTimeout(briTimer);
+      briTimer = setTimeout(pushBri, 150);
+    }});
+    briSlider.addEventListener("change", () => {{
+      clearTimeout(briTimer);
+      pushBri();
+    }});
+
+    function pushCt() {{
+      const k = Number(ctSlider.value);
+      const mired = Math.max(154, Math.min(500, Math.round(1000000 / k)));
+      sendLight({{ color_temp: mired }});
+    }}
+    ctSlider.addEventListener("input", () => {{
+      ctVal.textContent = ctSlider.value + " K";
+      clearTimeout(ctTimer);
+      ctTimer = setTimeout(pushCt, 150);
+    }});
+    ctSlider.addEventListener("change", () => {{
+      clearTimeout(ctTimer);
+      pushCt();
+    }});
+  </script>
 </body>
 </html>"""
 
@@ -535,6 +756,11 @@ class AlarmHandler(BaseHTTPRequestHandler):
                 self.send_json({"is_home": alarm_cfg["is_home"]})
             return
 
+        if self.path == "/api/light":
+            with state_lock:
+                self.send_json(get_light_status_locked())
+            return
+
         if self.path == "/api/alarm":
             with state_lock:
                 payload = dict(alarm_cfg)
@@ -546,6 +772,16 @@ class AlarmHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         length = int(self.headers.get("Content-Length", "0"))
         raw = self.rfile.read(length).decode("utf-8")
+
+        if self.path == "/api/light":
+            try:
+                data = json.loads(raw)
+                with state_lock:
+                    status_obj = apply_web_light_command_locked(data, self.server.mqtt_client)
+                self.send_json(status_obj)
+            except (ValueError, json.JSONDecodeError) as e:
+                self.send_json({"error": str(e)}, status=400)
+            return
 
         if self.path == "/api/presence":
             if not self.require_api_key():
@@ -628,7 +864,7 @@ if __name__ == "__main__":
     web_server.mqtt_client = client
     web_thread = threading.Thread(target=web_server.serve_forever, daemon=True)
     web_thread.start()
-    print(f"Morgenlys-webside startet på http://192.168.50.162:{WEB_PORT}")
+    print(f"Lys- og morgenrutineside startet på http://192.168.50.162:{WEB_PORT}")
 
     try:
         while not stop_event.wait(LOOP_INTERVAL_SEC):
@@ -644,9 +880,12 @@ if __name__ == "__main__":
                 if alarm_cfg["enabled"] and alarm_cfg["is_home"] and in_sunrise and last_sunrise_date != today_str:
                     last_sunrise_date = today_str
                     manual_brightness = False
+                    manual_color_temp = False
                     if not any(light_states.values()):
                         params = current_light_params_locked(transition=2)
                         params["state"] = "ON"
+                        current_brightness = params["brightness"]
+                        current_color_temp = params["color_temp"]
                         for light in LIGHT_NAMES:
                             light_states[light] = True
                         publish_to_lights(client, params)
@@ -658,8 +897,11 @@ if __name__ == "__main__":
                     transition = LOOP_INTERVAL_SEC if in_sunrise else 2
                     params = current_light_params_locked(transition=transition)
                     if manual_brightness:
-                        params.pop("brightness")
-                    publish_to_lights(client, params, only_if_on=True)
+                        params.pop("brightness", None)
+                    if manual_color_temp:
+                        params.pop("color_temp", None)
+                    if "brightness" in params or "color_temp" in params:
+                        publish_to_lights(client, params, only_if_on=True)
     finally:
         with state_lock:
             cancel_zb_timers()
