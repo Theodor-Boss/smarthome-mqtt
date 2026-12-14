@@ -1,5 +1,7 @@
+import hmac
 import html
 import json
+import os
 import signal
 import threading
 from datetime import datetime
@@ -31,13 +33,15 @@ LOOP_INTERVAL_SEC = 15
 READ_START = 20.0      # Kl. 20:00
 READ_STOP = 21.75      # Kl. 21:45
 READ_LUX = 0.45        # ~45% lysstyrke kl. 20:00
-NIGHT_LUX = 0.12       # ~12% lysstyrke (brightness ~30) efter kl. 21:45 og om natten
+NIGHT_LUX = 0.12       # ~12% lysstyrke efter kl. 21:45 og om natten
 
+ENV_FILE = Path(__file__).with_name(".env")
 ALARM_FILE = Path(__file__).with_name("alarm_config.json")
 DEFAULT_ALARM = {
     "enabled": True,
     "wake_up_time": "07:00",
     "sunrise_minutes": 15,
+    "is_home": True,
 }
 
 # --- TILSTAND I RAM ---
@@ -57,9 +61,51 @@ zb_watchdog_timer: threading.Timer | None = None
 
 alarm_cfg = dict(DEFAULT_ALARM)
 last_sunrise_date: str | None = None
+presence_api_key = ""
 
 
-# --- ALARM-KONFIGURATION (PERSISTENT) ---
+# --- API-NØGLE FRA .env / MILJØ ---
+def load_api_key() -> None:
+    global presence_api_key
+    key = os.environ.get("PRESENCE_API_KEY", "").strip()
+    if not key and ENV_FILE.exists():
+        for line in ENV_FILE.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            if k.strip() == "PRESENCE_API_KEY":
+                key = v.strip().strip('"').strip("'")
+                break
+    presence_api_key = key
+    if not presence_api_key:
+        print("Advarsel: PRESENCE_API_KEY mangler i .env — /api/presence afviser alle kald")
+
+
+def is_authorized(headers) -> bool:
+    if not presence_api_key:
+        return False
+    token = headers.get("X-API-Key", "").strip()
+    if not token:
+        auth = headers.get("Authorization", "").strip()
+        if auth.lower().startswith("bearer "):
+            token = auth[7:].strip()
+    return bool(token) and hmac.compare_digest(token, presence_api_key)
+
+
+def parse_bool(value) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        v = value.strip().lower()
+        if v in ("true", "1", "yes", "ja"):
+            return True
+        if v in ("false", "0", "no", "nej"):
+            return False
+    raise ValueError("Feltet 'home' skal være true eller false")
+
+
+# --- ALARM & TILSTEDEVÆRELSE (PERSISTENT) ---
 def load_alarm_config() -> None:
     global alarm_cfg
     if ALARM_FILE.exists():
@@ -69,6 +115,7 @@ def load_alarm_config() -> None:
                 "enabled": bool(loaded.get("enabled", True)),
                 "wake_up_time": str(loaded.get("wake_up_time", "07:00")),
                 "sunrise_minutes": max(1, min(120, int(loaded.get("sunrise_minutes", 15)))),
+                "is_home": bool(loaded.get("is_home", True)),
             }
             return
         except (ValueError, OSError):
@@ -83,7 +130,6 @@ def save_alarm_config() -> None:
 
 def update_alarm_config(enabled: bool, wake_up_time: str, sunrise_minutes: int) -> None:
     global last_sunrise_date
-    # Valider HH:MM format
     parts = wake_up_time.strip().split(":")
     if len(parts) != 2:
         raise ValueError("Ugyldigt tidsformat (brug HH:MM)")
@@ -98,11 +144,34 @@ def update_alarm_config(enabled: bool, wake_up_time: str, sunrise_minutes: int) 
         alarm_cfg["wake_up_time"] = formatted_time
         alarm_cfg["sunrise_minutes"] = minutes
         save_alarm_config()
-        # Nulstil dagens flag hvis det nye starttidspunkt ligger i fremtiden (godt til test)
         sunrise_h, _ = get_schedule_hours_locked()
         if get_time_in_hours() < sunrise_h:
             last_sunrise_date = None
         print(f"[Alarm] Opdateret: {alarm_cfg}")
+
+
+def set_presence_locked(home: bool, source: str, client: mqtt.Client) -> None:
+    global manual_brightness, is_dimming
+    changed = (alarm_cfg["is_home"] != home)
+    alarm_cfg["is_home"] = home
+    if changed:
+        save_alarm_config()
+
+    if not home:
+        manual_brightness = False
+        if is_dimming:
+            is_dimming = False
+            publish_to_lights(client, {"brightness_move": 0})
+        if any(light_states.values()):
+            for light in LIGHT_NAMES:
+                light_states[light] = False
+            publish_to_lights(client, {"state": "OFF", "transition": 1})
+            print(f"[Presence] Ude ({source}) -> Slukker lys og pauser morgenrutine")
+        elif changed:
+            print(f"[Presence] Ude ({source}) -> Pauser morgenrutine")
+    else:
+        if changed:
+            print(f"[Presence] Hjemme ({source}) -> Genaktiverer morgenrutine")
 
 
 # --- DØGNRYTME-MATEMATIK ---
@@ -174,8 +243,16 @@ def publish_to_lights(client: mqtt.Client, payload: dict, only_if_on: bool = Fal
 
 
 # --- FÆLLES LYS-HANDLINGER (kaldes med state_lock) ---
+def mark_home_on_physical_press(source: str) -> None:
+    if not alarm_cfg["is_home"]:
+        alarm_cfg["is_home"] = True
+        save_alarm_config()
+        print(f"[Presence] Fysisk tryk ({source}) -> Sætter status til Hjemme")
+
+
 def toggle_lights(client: mqtt.Client, source: str) -> None:
     global manual_brightness, is_dimming
+    mark_home_on_physical_press(source)
     manual_brightness = False
     if is_dimming:
         is_dimming = False
@@ -197,6 +274,7 @@ def toggle_lights(client: mqtt.Client, source: str) -> None:
 
 def start_dimming(client: mqtt.Client, source: str) -> None:
     global is_dimming, dim_direction, manual_brightness
+    mark_home_on_physical_press(source)
     if is_dimming:
         return
 
@@ -329,9 +407,10 @@ def on_message(client, userdata, msg):
                 stop_dimming(client, HUE_SWITCH_NAME)
 
 
-# --- LOKAL MOBIL-WEBSIDE TIL MORGENRUTINE (PORT 8081) ---
+# --- LOKAL MOBIL-WEBSIDE & API (PORT 8081) ---
 class ReusableHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
+    mqtt_client: mqtt.Client
 
 
 def render_page(notice: str = "") -> str:
@@ -350,6 +429,12 @@ def render_page(notice: str = "") -> str:
     bri_pct = round(params["brightness"] / 254 * 100)
     checked = "checked" if cfg["enabled"] else ""
     notice_html = f'<p class="notice">{html.escape(notice)}</p>' if notice else ""
+
+    is_home = cfg["is_home"]
+    badge_cls = "badge-home" if is_home else "badge-away"
+    badge_txt = "Hjemme" if is_home else "Ude (morgenlys sat på pause)"
+    next_home_val = "false" if is_home else "true"
+    presence_btn_txt = "Skift til Ude (sluk lys)" if is_home else "Skift til Hjemme"
 
     return f"""<!doctype html>
 <html lang="da">
@@ -370,8 +455,12 @@ def render_page(notice: str = "") -> str:
     }}
     .toggle {{ display: flex; align-items: center; justify-content: space-between; margin-top: 0; color: #fff; }}
     input[type="checkbox"] {{ width: 24px; height: 24px; accent-color: #f59e0b; }}
-    button {{ width: 100%; margin-top: 20px; padding: 14px; border: none; border-radius: 10px;
-              background: #f59e0b; color: #121214; font-size: 1.05rem; font-weight: 600; }}
+    button {{ width: 100%; margin-top: 16px; padding: 14px; border: none; border-radius: 10px;
+              background: #f59e0b; color: #121214; font-size: 1.05rem; font-weight: 600; cursor: pointer; }}
+    button.secondary {{ background: #2d2d38; color: #f1f1f4; }}
+    .badge {{ display: inline-block; padding: 6px 12px; border-radius: 999px; font-size: 0.9rem; font-weight: 600; }}
+    .badge-home {{ background: #1f3a29; color: #9ae6b4; }}
+    .badge-away {{ background: #4a2323; color: #feb2b2; }}
     .meta {{ font-size: 0.9rem; color: #a0a0b0; line-height: 1.6; }}
     .notice {{ background: #1f3a29; color: #9ae6b4; padding: 10px 12px; border-radius: 8px; }}
   </style>
@@ -379,6 +468,14 @@ def render_page(notice: str = "") -> str:
 <body>
   <h1>Morgenlys & Døgnrytme</h1>
   {notice_html}
+  <form class="card" method="POST" action="/presence">
+    <div class="toggle">
+      <span>Status</span>
+      <span class="badge {badge_cls}">{badge_txt}</span>
+    </div>
+    <input type="hidden" name="home" value="{next_home_val}">
+    <button type="submit" class="secondary">{presence_btn_txt}</button>
+  </form>
   <form class="card" method="POST" action="/">
     <label class="toggle">
       <span>Morgenlys aktivt</span>
@@ -421,17 +518,66 @@ class AlarmHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(encoded)
 
+    def require_api_key(self) -> bool:
+        if not presence_api_key:
+            self.send_json({"error": "PRESENCE_API_KEY er ikke konfigureret på serveren"}, status=503)
+            return False
+        if not is_authorized(self.headers):
+            self.send_json({"error": "Ugyldig eller manglende API-nøgle"}, status=401)
+            return False
+        return True
+
     def do_GET(self):
+        if self.path == "/api/presence":
+            if not self.require_api_key():
+                return
+            with state_lock:
+                self.send_json({"is_home": alarm_cfg["is_home"]})
+            return
+
         if self.path == "/api/alarm":
             with state_lock:
                 payload = dict(alarm_cfg)
             self.send_json(payload)
             return
+
         self.send_html(render_page())
 
     def do_POST(self):
         length = int(self.headers.get("Content-Length", "0"))
         raw = self.rfile.read(length).decode("utf-8")
+
+        if self.path == "/api/presence":
+            if not self.require_api_key():
+                return
+            try:
+                data = json.loads(raw)
+                if "home" not in data:
+                    raise ValueError("Mangler feltet 'home'")
+                home = parse_bool(data["home"])
+                source = str(data.get("source", "api"))[:32]
+            except (ValueError, json.JSONDecodeError) as e:
+                self.send_json({"error": str(e)}, status=400)
+                return
+
+            with state_lock:
+                set_presence_locked(home, source, self.server.mqtt_client)
+                is_home = alarm_cfg["is_home"]
+            self.send_json({"is_home": is_home, "source": source})
+            return
+
+        if self.path == "/presence":
+            form = parse_qs(raw)
+            try:
+                home = parse_bool(form.get("home", ["true"])[0])
+            except ValueError:
+                home = True
+            with state_lock:
+                set_presence_locked(home, "web", self.server.mqtt_client)
+            self.send_response(303)
+            self.send_header("Location", "/")
+            self.end_headers()
+            return
 
         if self.path == "/api/alarm":
             try:
@@ -467,20 +613,22 @@ def handle_exit(signum, frame):
 
 
 if __name__ == "__main__":
+    load_api_key()
     load_alarm_config()
     signal.signal(signal.SIGINT, handle_exit)
     signal.signal(signal.SIGTERM, handle_exit)
-
-    web_server = ReusableHTTPServer(("0.0.0.0", WEB_PORT), AlarmHandler)
-    web_thread = threading.Thread(target=web_server.serve_forever, daemon=True)
-    web_thread.start()
-    print(f"Morgenlys-webside startet på http://192.168.50.162:{WEB_PORT}")
 
     client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
     client.on_connect = on_connect
     client.on_message = on_message
     client.connect(MQTT_HOST, MQTT_PORT, keepalive=60)
     client.loop_start()
+
+    web_server = ReusableHTTPServer(("0.0.0.0", WEB_PORT), AlarmHandler)
+    web_server.mqtt_client = client
+    web_thread = threading.Thread(target=web_server.serve_forever, daemon=True)
+    web_thread.start()
+    print(f"Morgenlys-webside startet på http://192.168.50.162:{WEB_PORT}")
 
     try:
         while not stop_event.wait(LOOP_INTERVAL_SEC):
@@ -492,8 +640,8 @@ if __name__ == "__main__":
                 sunrise_h, wake_up_h = get_schedule_hours_locked()
                 in_sunrise = sunrise_h <= t < wake_up_h
 
-                # 1. Start automatisk morgenlys én gang pr. dag ved solopgang
-                if alarm_cfg["enabled"] and in_sunrise and last_sunrise_date != today_str:
+                # 1. Start automatisk morgenlys én gang pr. dag ved solopgang (kun når hjemme)
+                if alarm_cfg["enabled"] and alarm_cfg["is_home"] and in_sunrise and last_sunrise_date != today_str:
                     last_sunrise_date = today_str
                     manual_brightness = False
                     if not any(light_states.values()):
