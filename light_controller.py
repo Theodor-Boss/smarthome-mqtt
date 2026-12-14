@@ -17,6 +17,10 @@ SWITCH_NAME = "afbryder dør"
 # Brug "pulse" hvis du sætter ZBMINIR2 i pulse-mode (kun ét toggle pr. tryk).
 SWITCH_MODE = "edge"
 LIGHT_NAMES = ["loftlampe", "lampe_2"]
+HUE_SWITCH_NAME = "hue_wall_switch"
+HUE_TOGGLE_ACTION = "left_press_release"  # Brug "left_press_release" ved single_push_button
+
+
 
 # Døgnrytme-konstanter
 SUNRISE_TIME = 6.75
@@ -102,6 +106,7 @@ def toggle_lights(client: mqtt.Client) -> None:
 def on_connect(client, userdata, flags, reason_code, properties):
     print(f"Forbundet til Mosquitto (kode: {reason_code})")
     client.subscribe(f"{BASE_TOPIC}/{SWITCH_NAME}")
+    client.subscribe(f"{BASE_TOPIC}/{HUE_SWITCH_NAME}")
     for light in LIGHT_NAMES:
         client.subscribe(f"{BASE_TOPIC}/{light}")
         client.publish(f"{BASE_TOPIC}/{light}/get", json.dumps({"state": ""}))
@@ -135,6 +140,10 @@ def on_message(client, userdata, msg):
             switch_pressed = True
             switch_pressed_at = now
             toggle_lights(client)
+
+    # 3. Håndter knaptryk fra Philips Hue Wall Switch Module
+    if msg.topic == f"{BASE_TOPIC}/{HUE_SWITCH_NAME}" and data.get("action") == HUE_TOGGLE_ACTION:
+        toggle_lights(client)
 
 
 def handle_exit(signum, frame):
