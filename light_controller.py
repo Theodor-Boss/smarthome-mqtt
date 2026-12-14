@@ -17,8 +17,9 @@ LIGHT_NAMES = ["loftlampe", "lampe_2"]
 
 # Timing og dæmpning
 HOLD_THRESHOLD_SEC = 0.4   # Under 0,4 s = kort tryk (toggle), over = dæmpning
-MAX_HOLD_SEC = 6.0         # Selvhelende timeout for ZBMINIR2 hvis slip-pakke tabes
-DIM_SPEED = 45             # Enheder pr. sek. på 0-254 skala (~5,5 s fra bund til top)
+ENABLE_ZB_WATCHDOG = False # Slået fra til test (sæt evt. til True med MAX_HOLD_SEC = 15.0)
+MAX_HOLD_SEC = 15.0
+DIM_SPEED = 45             # Øg evt. til 65 (~3,9 s fra bund til top)
 
 # Døgnrytme-konstanter
 SUNRISE_TIME = 6.75
@@ -98,21 +99,28 @@ def publish_to_lights(client: mqtt.Client, payload: dict, only_if_on: bool = Fal
 
 
 # --- FÆLLES LYS-HANDLINGER (kaldes med state_lock) ---
-def toggle_lights(client: mqtt.Client) -> None:
-    global manual_brightness
+def toggle_lights(client: mqtt.Client, source: str) -> None:
+    global manual_brightness, is_dimming
     manual_brightness = False
+    if is_dimming:
+        is_dimming = False
+        publish_to_lights(client, {"brightness_move": 0})
 
     if any(light_states.values()):
-        print("Kort tryk -> Slukker lys")
+        print(f"[{source}] Kort tryk -> Slukker lys")
+        for light in LIGHT_NAMES:
+            light_states[light] = False
         publish_to_lights(client, {"state": "OFF", "transition": 1})
     else:
         params = current_light_params()
         params["state"] = "ON"
-        print(f"Kort tryk -> Tænder lys: {params}")
+        print(f"[{source}] Kort tryk -> Tænder lys: {params}")
+        for light in LIGHT_NAMES:
+            light_states[light] = True
         publish_to_lights(client, params)
 
 
-def start_dimming(client: mqtt.Client) -> None:
+def start_dimming(client: mqtt.Client, source: str) -> None:
     global is_dimming, dim_direction, manual_brightness
     if is_dimming:
         return
@@ -123,6 +131,8 @@ def start_dimming(client: mqtt.Client) -> None:
     if not any(light_states.values()):
         dim_direction = 1
         params = current_light_params()
+        for light in LIGHT_NAMES:
+            light_states[light] = True
         publish_to_lights(client, {
             "state": "ON",
             "brightness": 1,
@@ -130,15 +140,15 @@ def start_dimming(client: mqtt.Client) -> None:
             "transition": 0,
         })
         publish_to_lights(client, {"brightness_move": DIM_SPEED})
-        print("Langt tryk (slukket) -> Tænder lavt og øger lysstyrke")
+        print(f"[{source}] Langt tryk (slukket) -> Tænder lavt og øger lysstyrke")
     else:
         speed = DIM_SPEED * dim_direction
         publish_to_lights(client, {"brightness_move": speed}, only_if_on=True)
         retning = "øger" if dim_direction > 0 else "dæmper"
-        print(f"Langt tryk -> {retning} lysstyrke ({speed}/s)")
+        print(f"[{source}] Langt tryk -> {retning} lysstyrke ({speed}/s)")
 
 
-def stop_dimming(client: mqtt.Client) -> None:
+def stop_dimming(client: mqtt.Client, source: str) -> None:
     global is_dimming, dim_direction
     if not is_dimming:
         return
@@ -146,7 +156,7 @@ def stop_dimming(client: mqtt.Client) -> None:
     is_dimming = False
     publish_to_lights(client, {"brightness_move": 0})
     dim_direction *= -1
-    print("Slip -> Stopper dæmpning (vender retning til næste gang)")
+    print(f"[{source}] Slip -> Stopper dæmpning (vender retning til næste gang)")
 
 
 # --- TIMERE TIL ZBMINIR2 (EDGE-MODE) ---
@@ -166,9 +176,10 @@ def on_zb_hold_timeout(client: mqtt.Client) -> None:
         if not zb_pressed:
             return
         zb_hold_triggered = True
-        start_dimming(client)
-        zb_watchdog_timer = threading.Timer(MAX_HOLD_SEC, on_zb_watchdog, args=[client])
-        zb_watchdog_timer.start()
+        start_dimming(client, ZB_SWITCH_NAME)
+        if ENABLE_ZB_WATCHDOG:
+            zb_watchdog_timer = threading.Timer(MAX_HOLD_SEC, on_zb_watchdog, args=[client])
+            zb_watchdog_timer.start()
 
 
 def on_zb_watchdog(client: mqtt.Client) -> None:
@@ -176,11 +187,11 @@ def on_zb_watchdog(client: mqtt.Client) -> None:
     with state_lock:
         if not zb_pressed:
             return
-        print("Advarsel: ZBMINIR2 slip-timeout -> nulstiller paritet")
+        print(f"[{ZB_SWITCH_NAME}] Advarsel: slip-timeout -> nulstiller paritet")
         zb_pressed = False
         zb_hold_triggered = False
         cancel_zb_timers()
-        stop_dimming(client)
+        stop_dimming(client, ZB_SWITCH_NAME)
 
 
 # --- MQTT EVENT-CALLBACKS ---
@@ -194,7 +205,7 @@ def on_connect(client, userdata, flags, reason_code, properties):
 
 
 def on_message(client, userdata, msg):
-    global zb_pressed, zb_hold_triggered, zb_hold_timer
+    global zb_pressed, zb_hold_triggered, zb_hold_timer, is_dimming
 
     try:
         data = json.loads(msg.payload.decode("utf-8"))
@@ -212,32 +223,41 @@ def on_message(client, userdata, msg):
     if msg.topic == f"{BASE_TOPIC}/{ZB_SWITCH_NAME}" and data.get("action") == "toggle":
         with state_lock:
             if not zb_pressed:
+                print(f"[{ZB_SWITCH_NAME}] RAW toggle -> tryk ned")
                 zb_pressed = True
                 zb_hold_triggered = False
                 cancel_zb_timers()
                 zb_hold_timer = threading.Timer(HOLD_THRESHOLD_SEC, on_zb_hold_timeout, args=[client])
                 zb_hold_timer.start()
             else:
+                print(f"[{ZB_SWITCH_NAME}] RAW toggle -> slip")
                 cancel_zb_timers()
                 was_hold = zb_hold_triggered
                 zb_pressed = False
                 zb_hold_triggered = False
                 if was_hold:
-                    stop_dimming(client)
+                    stop_dimming(client, ZB_SWITCH_NAME)
                 else:
-                    toggle_lights(client)
+                    toggle_lights(client, ZB_SWITCH_NAME)
         return
 
     # 3. Philips Hue Wall Switch Module i single_push_button-mode
     if msg.topic == f"{BASE_TOPIC}/{HUE_SWITCH_NAME}":
         action = data.get("action")
+        if not action:
+            return
+        print(f"[{HUE_SWITCH_NAME}] RAW action={action}")
         with state_lock:
-            if action == "left_press_release":
-                toggle_lights(client)
+            if action == "left_press":
+                if is_dimming:
+                    is_dimming = False
+                    publish_to_lights(client, {"brightness_move": 0})
+            elif action == "left_press_release":
+                toggle_lights(client, HUE_SWITCH_NAME)
             elif action == "left_hold":
-                start_dimming(client)
+                start_dimming(client, HUE_SWITCH_NAME)
             elif action == "left_hold_release":
-                stop_dimming(client)
+                stop_dimming(client, HUE_SWITCH_NAME)
 
 
 def handle_exit(signum, frame):
